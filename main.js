@@ -1,4 +1,4 @@
-// Orchestrates: webcam → MediaPipe tracking → pinch state → MLS warp → Three.js render.
+// Orchestrates: webcam → MediaPipe tracking → pinch state → stable video render + rubber-band overlay.
 
 import { initTrackers, detect } from "./tracking.js";
 import { createWarp } from "./warp.js";
@@ -7,7 +7,7 @@ import { PinchController } from "./pinch.js";
 // ---- live-tunable params (driven by the on-screen panel) ----------------
 const P = {
   pinchRatio: 0.55,   // pinch if (thumb-index dist / hand span) < this
-  grabFrac: 0.14,     // grab snap radius = grabFrac * frame width
+  grabFrac: 0.11,     // grab snap radius = grabFrac * frame width
   springK: 220,       // rebound stiffness
   springDamping: 15,  // rebound damping (lower = bouncier)
   bandWidth: 1.0,     // textured rubber-band width multiplier
@@ -29,7 +29,6 @@ const SLIDERS = [
 ];
 
 const COLS = 64, ROWS = 48, MAX_HANDS = 2;
-const BAND_SEGMENTS = 18;
 const FACE_RUBBER_WIDTH_FRAC = 0.045;
 const HAND_RUBBER_WIDTH_FRAC = 0.035;
 
@@ -46,6 +45,9 @@ const video = document.getElementById("video");
 const glCanvas = document.getElementById("gl");
 const overlay = document.getElementById("overlay");
 const octx = overlay.getContext("2d");
+const sampleCanvas = document.createElement("canvas");
+sampleCanvas.width = 1; sampleCanvas.height = 1;
+const sampleCtx = sampleCanvas.getContext("2d", { willReadFrequently: true });
 const statusEl = document.getElementById("status");
 const progressEl = document.getElementById("progress");
 const progressFill = document.getElementById("progressFill");
@@ -67,52 +69,68 @@ function resolveAnchorPoint(faceLmPx, hands, a) {
   return h?.pts[a.anchor.idx] || null;
 }
 
-function drawTexturedBand(source, target, kind) {
+function sampleSkinColor(p) {
+  try {
+    const sx = clamp(Math.round(p.x), 0, Math.max(0, W - 1));
+    const sy = clamp(Math.round(p.y), 0, Math.max(0, H - 1));
+    sampleCtx.drawImage(video, sx, sy, 1, 1, 0, 0, 1, 1);
+    const [r, g, b] = sampleCtx.getImageData(0, 0, 1, 1).data;
+    return { r, g, b };
+  } catch {
+    return { r: 226, g: 174, b: 150 };
+  }
+}
+
+function color({ r, g, b }, alpha = 1, lift = 0) {
+  return `rgba(${clamp(r + lift, 0, 255)},${clamp(g + lift, 0, 255)},${clamp(b + lift, 0, 255)},${alpha})`;
+}
+
+function toView(p) {
+  return { x: W - p.x, y: p.y };
+}
+
+function drawRubberBand(sourceRaw, targetRaw, kind) {
+  const source = toView(sourceRaw);
+  const target = toView(targetRaw);
   const dx = target.x - source.x, dy = target.y - source.y;
   const len = Math.hypot(dx, dy);
-  if (len < 8) return;
+  if (len < 10) return;
 
   const ux = dx / len, uy = dy / len;
   const nx = -uy, ny = ux;
   const rootW = (kind === "face" ? FACE_RUBBER_WIDTH_FRAC : HAND_RUBBER_WIDTH_FRAC) * W * P.bandWidth;
-  const tipW = rootW * 0.72;
-  const srcLen = Math.max(8, rootW * 0.65);
-  const srcW = Math.max(10, rootW * 1.35);
-  const sx = clamp(source.x - srcLen * 0.45, 0, Math.max(0, W - srcLen));
-  const sy = clamp(source.y - srcW * 0.5, 0, Math.max(0, H - srcW));
+  const tipW = rootW * 0.58;
+  const mid = { x: (source.x + target.x) * 0.5, y: (source.y + target.y) * 0.5 };
+  const bend = Math.min(rootW * 0.35, len * 0.08);
+  const c = { x: mid.x + nx * bend, y: mid.y + ny * bend };
+  const skin = sampleSkinColor(sourceRaw);
 
   octx.save();
   octx.globalCompositeOperation = "source-over";
-  for (let i = 0; i < BAND_SEGMENTS; i++) {
-    const t0 = i / BAND_SEGMENTS, t1 = (i + 1) / BAND_SEGMENTS;
-    const c0 = { x: source.x + dx * t0, y: source.y + dy * t0 };
-    const c1 = { x: source.x + dx * t1, y: source.y + dy * t1 };
-    const w0 = rootW + (tipW - rootW) * t0;
-    const w1 = rootW + (tipW - rootW) * t1;
-    const w = (w0 + w1) * 0.5;
-    const segLen = Math.hypot(c1.x - c0.x, c1.y - c0.y) || 1;
-    const ox = c0.x - nx * w * 0.5;
-    const oy = c0.y - ny * w * 0.5;
 
-    octx.save();
-    octx.beginPath();
-    octx.moveTo(c0.x + nx * w0 * 0.5, c0.y + ny * w0 * 0.5);
-    octx.lineTo(c1.x + nx * w1 * 0.5, c1.y + ny * w1 * 0.5);
-    octx.lineTo(c1.x - nx * w1 * 0.5, c1.y - ny * w1 * 0.5);
-    octx.lineTo(c0.x - nx * w0 * 0.5, c0.y - ny * w0 * 0.5);
-    octx.closePath();
-    octx.clip();
-    octx.setTransform(
-      (ux * segLen) / srcLen, (uy * segLen) / srcLen,
-      (nx * w) / srcW, (ny * w) / srcW,
-      ox, oy,
-    );
-    octx.drawImage(video, sx, sy, srcLen, srcW, 0, 0, srcLen, srcW);
-    octx.restore();
-  }
+  const grad = octx.createLinearGradient(source.x, source.y, target.x, target.y);
+  grad.addColorStop(0, color(skin, 0.95, 10));
+  grad.addColorStop(0.55, color(skin, 0.92, 18));
+  grad.addColorStop(1, color(skin, 0.86, 2));
+
+  octx.beginPath();
+  octx.moveTo(source.x + nx * rootW * 0.5, source.y + ny * rootW * 0.5);
+  octx.quadraticCurveTo(c.x + nx * rootW * 0.35, c.y + ny * rootW * 0.35, target.x + nx * tipW * 0.5, target.y + ny * tipW * 0.5);
+  octx.lineTo(target.x - nx * tipW * 0.5, target.y - ny * tipW * 0.5);
+  octx.quadraticCurveTo(c.x - nx * rootW * 0.35, c.y - ny * rootW * 0.35, source.x - nx * rootW * 0.5, source.y - ny * rootW * 0.5);
+  octx.closePath();
+  octx.fillStyle = grad;
+  octx.fill();
+
+  octx.strokeStyle = color(skin, 0.32, 34);
+  octx.lineWidth = Math.max(1.2, rootW * 0.05);
+  octx.beginPath();
+  octx.moveTo(source.x + nx * rootW * 0.22, source.y + ny * rootW * 0.22);
+  octx.quadraticCurveTo(c.x + nx * rootW * 0.18, c.y + ny * rootW * 0.18, target.x + nx * tipW * 0.22, target.y + ny * tipW * 0.22);
+  octx.stroke();
 
   // Softly cap the grabbed end so the band reads as material, not a cut strip.
-  octx.fillStyle = kind === "face" ? "rgba(238,183,164,0.18)" : "rgba(236,190,165,0.14)";
+  octx.fillStyle = color(skin, 0.62, 8);
   octx.beginPath();
   octx.ellipse(target.x, target.y, tipW * 0.42, tipW * 0.28, Math.atan2(uy, ux), 0, Math.PI * 2);
   octx.fill();
@@ -122,26 +140,39 @@ function drawTexturedBand(source, target, kind) {
 function drawRubberEffect(faceLmPx, hands, a) {
   const source = resolveAnchorPoint(faceLmPx, hands, a);
   if (!source) return;
-  drawTexturedBand(source, { x: a.x, y: a.y }, a.anchor.type);
+  const target = { x: a.x, y: a.y };
+  window.__rubberDebug = {
+    source,
+    target,
+    sourceView: toView(source),
+    targetView: toView(target),
+    anchor: a.anchor,
+    kind: a.anchor.type,
+    W,
+    H,
+  };
+  drawRubberBand(source, target, a.anchor.type);
 }
 
 function drawDebug(faceLmPx, hands, a) {
   octx.fillStyle = "rgba(80,220,120,0.6)";
-  for (const p of faceLmPx) { octx.beginPath(); octx.arc(p.x, p.y, 1.2, 0, 7); octx.fill(); }
+  for (const raw of faceLmPx) { const p = toView(raw); octx.beginPath(); octx.arc(p.x, p.y, 1.2, 0, 7); octx.fill(); }
   if (faceLmPx.length) {
     octx.fillStyle = "#ffd23f";
-    for (const idx of CONTROLS) { const p = faceLmPx[idx]; octx.beginPath(); octx.arc(p.x, p.y, 3, 0, 7); octx.fill(); }
+    for (const idx of CONTROLS) { const p = toView(faceLmPx[idx]); octx.beginPath(); octx.arc(p.x, p.y, 3, 0, 7); octx.fill(); }
   }
   for (const h of hands) {
     const isPincher = h.label === a.pincherLabel;
     octx.fillStyle = isPincher ? "#ff5470" : "#37c0ff";
-    for (const p of h.pts) { octx.beginPath(); octx.arc(p.x, p.y, 3, 0, 7); octx.fill(); }
+    for (const raw of h.pts) { const p = toView(raw); octx.beginPath(); octx.arc(p.x, p.y, 3, 0, 7); octx.fill(); }
     if (isPincher && a.pinchPoint) {
+      const thumb = toView(h.pts[4]);
+      const index = toView(h.pts[8]);
       octx.strokeStyle = "#ff5470"; octx.lineWidth = 2;
-      octx.beginPath(); octx.moveTo(h.pts[4].x, h.pts[4].y); octx.lineTo(h.pts[8].x, h.pts[8].y); octx.stroke();
+      octx.beginPath(); octx.moveTo(thumb.x, thumb.y); octx.lineTo(index.x, index.y); octx.stroke();
     }
   }
-  if (a.active) { octx.fillStyle = "#c14bff"; octx.beginPath(); octx.arc(a.x, a.y, 6, 0, 7); octx.fill(); }
+  if (a.active) { const p = toView(a); octx.fillStyle = "#c14bff"; octx.beginPath(); octx.arc(p.x, p.y, 6, 0, 7); octx.fill(); }
 }
 
 function updateHud(face, hands, a) {

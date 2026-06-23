@@ -16,8 +16,9 @@
     h1 { font-size: 18px; font-weight: 600; margin: 8px 0 0; letter-spacing: .5px; }
     #stage { position: relative; line-height: 0; border-radius: 12px; overflow: hidden;
              box-shadow: 0 12px 40px rgba(0,0,0,.5); }
-    /* mirror both layers for a natural selfie view */
-    #gl, #overlay { transform: scaleX(-1); display: block; max-width: 92vw; height: auto; }
+    /* mirror the webcam layer for a natural selfie view; overlay coordinates are mirrored in JS */
+    #gl { transform: scaleX(-1); display: block; max-width: 92vw; height: auto; }
+    #overlay { display: block; max-width: 92vw; height: auto; }
     #overlay { position: absolute; inset: 0; pointer-events: none; }
     video { display: none; }
     .bar { display: flex; align-items: center; gap: 14px; }

@@ -53,7 +53,7 @@ npx serve .
 | 回弹阻尼 | 余震，越小越 Q 弹、越大越快停稳 |
 | 橡胶带宽 | 被拉出来的纹理带宽度，越大越厚 |
 
-`main.js` 顶部 `P = {...}` 是这些值的默认值；`COLS/ROWS` 控制底图网格密度，`BAND_SEGMENTS` 和 `*_RUBBER_WIDTH_FRAC` 控制橡胶带形态。
+`main.js` 顶部 `P = {...}` 是这些值的默认值；`COLS/ROWS` 控制底图网格密度，`*_RUBBER_WIDTH_FRAC` 控制橡胶带形态。
 
 ## 文件
 
