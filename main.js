@@ -10,8 +10,8 @@ const P = {
   pinchRatio: 0.55,   // pinch if (thumb-index dist / hand span) < this
   grabFrac: 0.14,     // grab snap radius = grabFrac * frame width
   springK: 220,       // rebound stiffness
-  springDamping: 18,  // rebound damping (lower = bouncier)
-  mlsAlpha: 1.2,      // MLS weight falloff (higher = more localized)
+  springDamping: 15,  // rebound damping (lower = bouncier)
+  mlsAlpha: 0.95,     // MLS weight falloff (higher = more localized)
   target: "auto",     // grab target mode: 'auto' | 'face' | 'hand'
 };
 const TARGET_MODES = [
@@ -30,6 +30,9 @@ const SLIDERS = [
 ];
 
 const COLS = 64, ROWS = 48, MAX_HANDS = 2;
+const FACE_PULL_RADIUS_FRAC = 0.18;
+const HAND_PULL_RADIUS_FRAC = 0.13;
+const MIN_PULL_FALLOFF = 0.18;
 
 // Fixed control points = the face-oval ring + a few interior anchors.
 const CONTROLS = [
@@ -66,10 +69,33 @@ function buildControls(faceLmPx, hands, a) {
   let k = 0;
   const { px, py, qx, qy } = ctrlBuf;
   const fix = (p) => { px[k] = qx[k] = p.x; py[k] = qy[k] = p.y; k++; };
+  const move = (p, dx, dy, t) => {
+    px[k] = p.x; py[k] = p.y;
+    qx[k] = p.x + dx * t; qy[k] = p.y + dy * t;
+    k++;
+  };
+  const falloff = (d, r) => {
+    if (d >= r) return 0;
+    const x = 1 - d / r;
+    return MIN_PULL_FALLOFF + (1 - MIN_PULL_FALLOFF) * x * x * (3 - 2 * x);
+  };
+  const faceGrab = a.anchor.type === "face" ? faceLmPx[a.anchor.idx] : null;
+  const targetHand = a.anchor.type === "hand"
+    ? hands.find((h) => h.label === a.anchor.label)
+    : null;
+  const handGrab = targetHand?.pts[a.anchor.idx] || null;
+  const grab = faceGrab || handGrab;
+  if (!grab) return 0;
+  const dx = a.x - grab.x;
+  const dy = a.y - grab.y;
+  const facePullRadius = FACE_PULL_RADIUS_FRAC * W;
+  const handPullRadius = HAND_PULL_RADIUS_FRAC * W;
+
   for (const b of borders) fix(b);
   if (faceLmPx.length) {
     for (const idx of CONTROLS) {
       if (a.anchor.type === "face" && a.anchor.idx === idx) continue;
+      if (faceGrab && Math.hypot(faceLmPx[idx].x - faceGrab.x, faceLmPx[idx].y - faceGrab.y) < facePullRadius) continue;
       fix(faceLmPx[idx]);
     }
   }
@@ -77,14 +103,22 @@ function buildControls(faceLmPx, hands, a) {
     if (h.label === a.pincherLabel) continue;
     for (let i = 0; i < h.pts.length; i++) {
       if (a.anchor.type === "hand" && a.anchor.label === h.label && a.anchor.idx === i) continue;
+      if (targetHand === h && handGrab && Math.hypot(h.pts[i].x - handGrab.x, h.pts[i].y - handGrab.y) < handPullRadius) continue;
       fix(h.pts[i]);
     }
   }
-  const g = a.anchor.type === "face"
-    ? faceLmPx[a.anchor.idx]
-    : hands.find((h) => h.label === a.anchor.label)?.pts[a.anchor.idx];
-  if (!g) return 0;
-  px[k] = g.x; py[k] = g.y; qx[k] = a.x; qy[k] = a.y; k++;
+
+  if (faceGrab) {
+    for (const p of faceLmPx) {
+      const t = falloff(Math.hypot(p.x - faceGrab.x, p.y - faceGrab.y), facePullRadius);
+      if (t) move(p, dx, dy, t);
+    }
+  } else if (targetHand && handGrab) {
+    for (const p of targetHand.pts) {
+      const t = falloff(Math.hypot(p.x - handGrab.x, p.y - handGrab.y), handPullRadius);
+      if (t) move(p, dx, dy, t);
+    }
+  }
   return k;
 }
 
@@ -237,7 +271,7 @@ async function start() {
     pinch = new PinchController(P, W);
     borders = makeBorders(W, H);
 
-    const max = borders.length + CONTROLS.length + MAX_HANDS * 21 + 1;
+    const max = borders.length + CONTROLS.length + 468 + MAX_HANDS * 21 + 1;
     ctrlBuf = {
       px: new Float32Array(max), py: new Float32Array(max),
       qx: new Float32Array(max), qy: new Float32Array(max),
@@ -247,6 +281,7 @@ async function start() {
     panelEl.hidden = false;
     progressEl.hidden = true;
     running = true;
+    document.getElementById("startBtn").textContent = "运行中";
     statusEl.textContent = "捏住脸或另一只手的手指往外拉 · 按 D 调试";
     requestAnimationFrame(loop);
   } catch (err) {
