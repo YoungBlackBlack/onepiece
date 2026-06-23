@@ -1,0 +1,267 @@
+// Orchestrates: webcam → MediaPipe tracking → pinch state → MLS warp → Three.js render.
+
+import { initTrackers, detect } from "./tracking.js";
+import { createWarp } from "./warp.js";
+import { mlsRigidDeform } from "./mls.js";
+import { PinchController } from "./pinch.js";
+
+// ---- live-tunable params (driven by the on-screen panel) ----------------
+const P = {
+  pinchRatio: 0.55,   // pinch if (thumb-index dist / hand span) < this
+  grabFrac: 0.14,     // grab snap radius = grabFrac * frame width
+  springK: 220,       // rebound stiffness
+  springDamping: 18,  // rebound damping (lower = bouncier)
+  mlsAlpha: 1.2,      // MLS weight falloff (higher = more localized)
+  target: "auto",     // grab target mode: 'auto' | 'face' | 'hand'
+};
+const TARGET_MODES = [
+  { key: "auto", label: "自动" },
+  { key: "face", label: "只拉脸" },
+  { key: "hand", label: "只拉手" },
+];
+window.__rubberParams = P; // also reachable from devtools console
+
+const SLIDERS = [
+  { key: "pinchRatio", label: "捏合灵敏度↑松", min: 0.25, max: 1.0, step: 0.01 },
+  { key: "grabFrac", label: "抓取半径", min: 0.05, max: 0.3, step: 0.01 },
+  { key: "springK", label: "回弹刚度 K", min: 30, max: 500, step: 5 },
+  { key: "springDamping", label: "回弹阻尼", min: 2, max: 60, step: 1 },
+  { key: "mlsAlpha", label: "变形 α", min: 0.6, max: 2.0, step: 0.05 },
+];
+
+const COLS = 64, ROWS = 48, MAX_HANDS = 2;
+
+// Fixed control points = the face-oval ring + a few interior anchors.
+const CONTROLS = [
+  10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365,
+  379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93,
+  234, 127, 162, 21, 54, 103, 67, 109,
+  1, 168, 6, 197, 5, 4, 33, 263, 133, 362, 61, 291, 0, 17,
+];
+
+// ---- DOM ---------------------------------------------------------------
+const video = document.getElementById("video");
+const glCanvas = document.getElementById("gl");
+const overlay = document.getElementById("overlay");
+const octx = overlay.getContext("2d");
+const statusEl = document.getElementById("status");
+const progressEl = document.getElementById("progress");
+const progressFill = document.getElementById("progressFill");
+const hudEl = document.getElementById("hud");
+const panelEl = document.getElementById("panel");
+
+let W = 0, H = 0, warp = null, pinch = null, borders = [];
+let lastTs = 0, debug = false, running = false, ctrlBuf = null;
+let fps = 0;
+
+function makeBorders(W, H) {
+  return [
+    { x: 0, y: 0 }, { x: W, y: 0 }, { x: 0, y: H }, { x: W, y: H },
+    { x: W / 2, y: 0 }, { x: W / 2, y: H }, { x: 0, y: H / 2 }, { x: W, y: H / 2 },
+    { x: W / 4, y: 0 }, { x: 3 * W / 4, y: 0 }, { x: W / 4, y: H }, { x: 3 * W / 4, y: H },
+  ];
+}
+
+function buildControls(faceLmPx, hands, a) {
+  let k = 0;
+  const { px, py, qx, qy } = ctrlBuf;
+  const fix = (p) => { px[k] = qx[k] = p.x; py[k] = qy[k] = p.y; k++; };
+  for (const b of borders) fix(b);
+  if (faceLmPx.length) {
+    for (const idx of CONTROLS) {
+      if (a.anchor.type === "face" && a.anchor.idx === idx) continue;
+      fix(faceLmPx[idx]);
+    }
+  }
+  for (const h of hands) {
+    if (h.label === a.pincherLabel) continue;
+    for (let i = 0; i < h.pts.length; i++) {
+      if (a.anchor.type === "hand" && a.anchor.label === h.label && a.anchor.idx === i) continue;
+      fix(h.pts[i]);
+    }
+  }
+  const g = a.anchor.type === "face"
+    ? faceLmPx[a.anchor.idx]
+    : hands.find((h) => h.label === a.anchor.label)?.pts[a.anchor.idx];
+  if (!g) return 0;
+  px[k] = g.x; py[k] = g.y; qx[k] = a.x; qy[k] = a.y; k++;
+  return k;
+}
+
+function drawDebug(faceLmPx, hands, a) {
+  octx.clearRect(0, 0, W, H);
+  octx.fillStyle = "rgba(80,220,120,0.6)";
+  for (const p of faceLmPx) { octx.beginPath(); octx.arc(p.x, p.y, 1.2, 0, 7); octx.fill(); }
+  if (faceLmPx.length) {
+    octx.fillStyle = "#ffd23f";
+    for (const idx of CONTROLS) { const p = faceLmPx[idx]; octx.beginPath(); octx.arc(p.x, p.y, 3, 0, 7); octx.fill(); }
+  }
+  for (const h of hands) {
+    const isPincher = h.label === a.pincherLabel;
+    octx.fillStyle = isPincher ? "#ff5470" : "#37c0ff";
+    for (const p of h.pts) { octx.beginPath(); octx.arc(p.x, p.y, 3, 0, 7); octx.fill(); }
+    if (isPincher && a.pinchPoint) {
+      octx.strokeStyle = "#ff5470"; octx.lineWidth = 2;
+      octx.beginPath(); octx.moveTo(h.pts[4].x, h.pts[4].y); octx.lineTo(h.pts[8].x, h.pts[8].y); octx.stroke();
+    }
+  }
+  if (a.active) { octx.fillStyle = "#c14bff"; octx.beginPath(); octx.arc(a.x, a.y, 6, 0, 7); octx.fill(); }
+}
+
+function updateHud(face, hands, a) {
+  const state = a.active ? (a.pinching ? "拉伸中" : "回弹中") : "空闲";
+  const tgt = a.anchor ? (a.anchor.type === "face" ? "脸#" + a.anchor.idx : "手#" + a.anchor.idx) : "—";
+  const modeLabel = (TARGET_MODES.find((m) => m.key === P.target) || {}).label || P.target;
+  hudEl.textContent =
+    `FPS ${fps.toFixed(0)}  模式 ${modeLabel}\n脸 ${face ? "✓" : "✗"}  手 ${hands.length}\n状态 ${state}  目标 ${tgt}`;
+}
+
+function loop(now) {
+  if (!running) return;
+  requestAnimationFrame(loop);
+  if (video.readyState < 2) return;
+
+  let dt = lastTs ? (now - lastTs) / 1000 : 0.016;
+  fps = fps * 0.9 + (1 / Math.max(dt, 1e-3)) * 0.1;
+  dt = Math.min(dt, 0.05);
+  lastTs = now;
+
+  const { face, hands: rawHands } = detect(video, now);
+  const { positions, rest, n, geo } = warp;
+
+  const faceLmPx = face ? face.map((l) => ({ x: l.x * W, y: l.y * H })) : [];
+  const hands = rawHands.map((h) => ({
+    label: h.label,
+    pts: h.points.map((l) => ({ x: l.x * W, y: l.y * H })),
+  }));
+
+  let a = { active: false, anchor: null, pinching: false, pincherLabel: null };
+  if (faceLmPx.length || hands.length) {
+    a = pinch.update(faceLmPx, hands, dt);
+    if (a.active) {
+      const m = buildControls(faceLmPx, hands, a);
+      const { px, py, qx, qy } = ctrlBuf;
+      if (m) mlsRigidDeform(rest, positions, n, px, py, qx, qy, m, P.mlsAlpha);
+      else positions.set(rest);
+    } else {
+      positions.set(rest);
+    }
+  } else {
+    positions.set(rest);
+  }
+  geo.attributes.position.needsUpdate = true;
+
+  if (debug) drawDebug(faceLmPx, hands, a);
+  else octx.clearRect(0, 0, W, H);
+
+  updateHud(face, hands, a);
+  warp.render();
+}
+
+function setTarget(mode) {
+  P.target = mode;
+  for (const b of panelEl.querySelectorAll(".seg-btn")) {
+    b.classList.toggle("active", b.dataset.mode === mode);
+  }
+}
+
+function buildPanel() {
+  panelEl.innerHTML = "";
+
+  // segmented control: what does a pinch grab?
+  const seg = document.createElement("div");
+  seg.className = "seg";
+  const cap = document.createElement("span"); cap.className = "s-name"; cap.textContent = "抓取目标";
+  seg.appendChild(cap);
+  for (const m of TARGET_MODES) {
+    const b = document.createElement("button");
+    b.className = "seg-btn"; b.dataset.mode = m.key; b.textContent = m.label;
+    if (m.key === P.target) b.classList.add("active");
+    b.addEventListener("click", () => setTarget(m.key));
+    seg.appendChild(b);
+  }
+  panelEl.appendChild(seg);
+
+  for (const s of SLIDERS) {
+    const row = document.createElement("label");
+    row.className = "slider-row";
+    const name = document.createElement("span"); name.className = "s-name"; name.textContent = s.label;
+    const input = document.createElement("input");
+    input.type = "range"; input.min = s.min; input.max = s.max; input.step = s.step; input.value = P[s.key];
+    const val = document.createElement("span"); val.className = "s-val"; val.textContent = P[s.key];
+    input.addEventListener("input", () => { P[s.key] = +input.value; val.textContent = input.value; });
+    row.append(name, input, val);
+    panelEl.appendChild(row);
+  }
+  const copy = document.createElement("button");
+  copy.id = "copyBtn"; copy.textContent = "复制当前数值";
+  copy.addEventListener("click", async () => {
+    const text = JSON.stringify(P, null, 2);
+    try { await navigator.clipboard.writeText(text); copy.textContent = "已复制 ✓"; }
+    catch { copy.textContent = text; }
+    setTimeout(() => (copy.textContent = "复制当前数值"), 1500);
+  });
+  panelEl.appendChild(copy);
+}
+
+function onProgress(frac, label) {
+  progressEl.hidden = false;
+  progressFill.style.width = (Math.max(0, Math.min(1, frac)) * 100).toFixed(0) + "%";
+  statusEl.textContent = label;
+}
+
+function canCreateWebGL() {
+  const c = document.createElement("canvas");
+  return !!(c.getContext("webgl2") || c.getContext("webgl"));
+}
+
+async function start() {
+  if (running) return;
+  document.getElementById("startBtn").disabled = true;
+  try {
+    if (!canCreateWebGL()) {
+      throw new Error("当前浏览器无法创建 WebGL 上下文，请开启硬件加速或换用支持 WebGL 的浏览器");
+    }
+    await initTrackers(onProgress);
+    statusEl.textContent = "请求摄像头…";
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 640, height: 480, facingMode: "user" }, audio: false,
+    });
+    video.srcObject = stream;
+    await video.play();
+
+    W = video.videoWidth; H = video.videoHeight;
+    for (const c of [glCanvas, overlay]) { c.width = W; c.height = H; }
+
+    warp = createWarp(glCanvas, video, W, H, COLS, ROWS);
+    pinch = new PinchController(P, W);
+    borders = makeBorders(W, H);
+
+    const max = borders.length + CONTROLS.length + MAX_HANDS * 21 + 1;
+    ctrlBuf = {
+      px: new Float32Array(max), py: new Float32Array(max),
+      qx: new Float32Array(max), qy: new Float32Array(max),
+    };
+
+    buildPanel();
+    panelEl.hidden = false;
+    progressEl.hidden = true;
+    running = true;
+    statusEl.textContent = "捏住脸或另一只手的手指往外拉 · 按 D 调试";
+    requestAnimationFrame(loop);
+  } catch (err) {
+    console.error(err);
+    progressEl.hidden = true;
+    statusEl.textContent = "出错：" + err.message;
+    document.getElementById("startBtn").disabled = false;
+  }
+}
+
+document.getElementById("startBtn").addEventListener("click", start);
+window.addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (k === "d") debug = !debug;
+  else if (k === "a" && running) setTarget("auto");
+  else if (k === "f" && running) setTarget("face");
+  else if (k === "h" && running) setTarget("hand");
+});

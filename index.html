@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>橡胶果实 · 人脸拉伸特效</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 16px;
+      background: radial-gradient(circle at 50% 30%, #1a2230, #0b0e14);
+      color: #e8edf5; font-family: -apple-system, "PingFang SC", system-ui, sans-serif;
+    }
+    h1 { font-size: 18px; font-weight: 600; margin: 8px 0 0; letter-spacing: .5px; }
+    #stage { position: relative; line-height: 0; border-radius: 12px; overflow: hidden;
+             box-shadow: 0 12px 40px rgba(0,0,0,.5); }
+    /* mirror both layers for a natural selfie view */
+    #gl, #overlay { transform: scaleX(-1); display: block; max-width: 92vw; height: auto; }
+    #overlay { position: absolute; inset: 0; pointer-events: none; }
+    video { display: none; }
+    .bar { display: flex; align-items: center; gap: 14px; }
+    button {
+      background: #2d6cff; color: #fff; border: 0; padding: 10px 22px;
+      font-size: 15px; border-radius: 999px; cursor: pointer; font-weight: 600;
+    }
+    button:hover { background: #1f5be0; }
+    #status { font-size: 13px; color: #9fb0c8; min-height: 18px; }
+    #progress { width: 260px; height: 8px; border-radius: 999px; background: #1d2735; overflow: hidden; }
+    #progress[hidden] { display: none; }
+    #progressFill { width: 0%; height: 100%; border-radius: 999px;
+      background: linear-gradient(90deg, #2d6cff, #5aa9ff); transition: width .2s ease; }
+    .hint { font-size: 12px; color: #6b7a91; max-width: 520px; text-align: center; line-height: 1.6; }
+    #hud {
+      position: absolute; top: 8px; left: 10px; z-index: 5; pointer-events: none;
+      font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: #d7f0ff; white-space: pre; text-shadow: 0 1px 3px rgba(0,0,0,.9);
+    }
+    #panel {
+      display: flex; flex-direction: column; gap: 8px; width: 340px; max-width: 92vw;
+      padding: 14px 16px; background: #131a26; border-radius: 12px;
+      box-shadow: 0 8px 24px rgba(0,0,0,.4);
+    }
+    #panel[hidden] { display: none; }
+    .slider-row { display: grid; grid-template-columns: 96px 1fr 48px; align-items: center; gap: 10px; font-size: 12px; color: #b9c6da; }
+    .slider-row input[type=range] { width: 100%; accent-color: #2d6cff; }
+    .s-val { text-align: right; font-variant-numeric: tabular-nums; color: #e8edf5; }
+    #copyBtn { margin-top: 4px; align-self: flex-start; background: #243248; padding: 6px 14px; font-size: 12px; }
+    #copyBtn:hover { background: #2e3f59; }
+    .seg { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+    .seg-btn { background: #1d2735; color: #b9c6da; border: 1px solid #2c3a50; padding: 5px 12px;
+      font-size: 12px; border-radius: 8px; cursor: pointer; font-weight: 500; }
+    .seg-btn:hover { background: #243248; }
+    .seg-btn.active { background: #2d6cff; color: #fff; border-color: #2d6cff; }
+  </style>
+</head>
+<body>
+  <h1>🫧 橡胶果实 · 实时人脸拉伸</h1>
+  <div id="stage">
+    <canvas id="gl"></canvas>
+    <canvas id="overlay"></canvas>
+    <div id="hud"></div>
+  </div>
+  <video id="video" playsinline muted></video>
+  <div class="bar">
+    <button id="startBtn">开始</button>
+    <span id="status">点击「开始」并允许摄像头</span>
+  </div>
+  <div id="progress" hidden><div id="progressFill"></div></div>
+  <div id="panel" hidden></div>
+  <p class="hint">
+    用拇指 + 食指捏合，然后往外拉 —— 被捏住的地方会像橡皮一样被拉长，松手弹回。<br />
+    可以捏<b>脸</b>(尤其嘴角)，也可以用一只手去捏<b>另一只手的手指</b>把手指边缘拉长。<br />
+    按 <b>D</b> 键切换调试叠加层(脸部关键点 / 控制点 / 手指 / 锚点)。
+  </p>
+
+  <script type="importmap">
+    { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+  </script>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
