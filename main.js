@@ -11,7 +11,7 @@ const P = {
   grabFrac: 0.14,     // grab snap radius = grabFrac * frame width
   springK: 220,       // rebound stiffness
   springDamping: 15,  // rebound damping (lower = bouncier)
-  mlsAlpha: 0.95,     // MLS weight falloff (higher = more localized)
+  mlsAlpha: 1.15,     // MLS weight falloff (higher = more localized)
   target: "auto",     // grab target mode: 'auto' | 'face' | 'hand'
 };
 const TARGET_MODES = [
@@ -30,9 +30,11 @@ const SLIDERS = [
 ];
 
 const COLS = 64, ROWS = 48, MAX_HANDS = 2;
-const FACE_PULL_RADIUS_FRAC = 0.18;
+const FACE_PULL_RADIUS_FRAC = 0.14;
+const FACE_GUARD_RADIUS_FRAC = 0.22;
+const FACE_MOVE_LIMIT = 56;
+const FACE_GUARD_LIMIT = 36;
 const HAND_PULL_RADIUS_FRAC = 0.13;
-const MIN_PULL_FALLOFF = 0.18;
 
 // Fixed control points = the face-oval ring + a few interior anchors.
 const CONTROLS = [
@@ -68,8 +70,15 @@ function makeBorders(W, H) {
 function buildControls(faceLmPx, hands, a) {
   let k = 0;
   const { px, py, qx, qy } = ctrlBuf;
-  const fix = (p) => { px[k] = qx[k] = p.x; py[k] = qy[k] = p.y; k++; };
-  const move = (p, dx, dy, t) => {
+  const used = new Set();
+  const fix = (p, key = p) => {
+    if (used.has(key)) return;
+    used.add(key);
+    px[k] = qx[k] = p.x; py[k] = qy[k] = p.y; k++;
+  };
+  const move = (p, dx, dy, t, key = p) => {
+    if (used.has(key)) return;
+    used.add(key);
     px[k] = p.x; py[k] = p.y;
     qx[k] = p.x + dx * t; qy[k] = p.y + dy * t;
     k++;
@@ -77,7 +86,7 @@ function buildControls(faceLmPx, hands, a) {
   const falloff = (d, r) => {
     if (d >= r) return 0;
     const x = 1 - d / r;
-    return MIN_PULL_FALLOFF + (1 - MIN_PULL_FALLOFF) * x * x * (3 - 2 * x);
+    return x * x * (3 - 2 * x);
   };
   const faceGrab = a.anchor.type === "face" ? faceLmPx[a.anchor.idx] : null;
   const targetHand = a.anchor.type === "hand"
@@ -89,14 +98,15 @@ function buildControls(faceLmPx, hands, a) {
   const dx = a.x - grab.x;
   const dy = a.y - grab.y;
   const facePullRadius = FACE_PULL_RADIUS_FRAC * W;
+  const faceGuardRadius = FACE_GUARD_RADIUS_FRAC * W;
   const handPullRadius = HAND_PULL_RADIUS_FRAC * W;
 
-  for (const b of borders) fix(b);
+  for (let i = 0; i < borders.length; i++) fix(borders[i], "b" + i);
   if (faceLmPx.length) {
     for (const idx of CONTROLS) {
       if (a.anchor.type === "face" && a.anchor.idx === idx) continue;
       if (faceGrab && Math.hypot(faceLmPx[idx].x - faceGrab.x, faceLmPx[idx].y - faceGrab.y) < facePullRadius) continue;
-      fix(faceLmPx[idx]);
+      fix(faceLmPx[idx], "f" + idx);
     }
   }
   for (const h of hands) {
@@ -104,19 +114,32 @@ function buildControls(faceLmPx, hands, a) {
     for (let i = 0; i < h.pts.length; i++) {
       if (a.anchor.type === "hand" && a.anchor.label === h.label && a.anchor.idx === i) continue;
       if (targetHand === h && handGrab && Math.hypot(h.pts[i].x - handGrab.x, h.pts[i].y - handGrab.y) < handPullRadius) continue;
-      fix(h.pts[i]);
+      fix(h.pts[i], "h" + h.label + ":" + i);
     }
   }
 
   if (faceGrab) {
-    for (const p of faceLmPx) {
-      const t = falloff(Math.hypot(p.x - faceGrab.x, p.y - faceGrab.y), facePullRadius);
-      if (t) move(p, dx, dy, t);
+    const local = faceLmPx
+      .map((p, idx) => ({ p, idx, d: Math.hypot(p.x - faceGrab.x, p.y - faceGrab.y) }))
+      .sort((a, b) => a.d - b.d);
+    let moved = 0;
+    for (const item of local) {
+      if (item.d >= facePullRadius || moved >= FACE_MOVE_LIMIT) break;
+      move(item.p, dx, dy, falloff(item.d, facePullRadius), "f" + item.idx);
+      moved++;
+    }
+    let guarded = 0;
+    for (const item of local) {
+      if (item.d <= facePullRadius) continue;
+      if (item.d > faceGuardRadius || guarded >= FACE_GUARD_LIMIT) break;
+      fix(item.p, "f" + item.idx);
+      guarded++;
     }
   } else if (targetHand && handGrab) {
-    for (const p of targetHand.pts) {
+    for (let i = 0; i < targetHand.pts.length; i++) {
+      const p = targetHand.pts[i];
       const t = falloff(Math.hypot(p.x - handGrab.x, p.y - handGrab.y), handPullRadius);
-      if (t) move(p, dx, dy, t);
+      if (t) move(p, dx, dy, t, "h" + targetHand.label + ":" + i);
     }
   }
   return k;
