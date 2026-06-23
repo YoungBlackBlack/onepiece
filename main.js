@@ -35,6 +35,15 @@ const FACE_GUARD_RADIUS_FRAC = 0.2;
 const FACE_MOVE_LIMIT = 34;
 const FACE_GUARD_LIMIT = 72;
 const HAND_PULL_RADIUS_FRAC = 0.13;
+const HAND_BAND_WIDTH_FRAC = 0.026;
+const HAND_GUARD_WIDTH_FRAC = 0.045;
+const FINGER_CHAINS = [
+  [1, 2, 3, 4],
+  [5, 6, 7, 8],
+  [9, 10, 11, 12],
+  [13, 14, 15, 16],
+  [17, 18, 19, 20],
+];
 
 // Fixed control points = the face-oval ring + a few interior anchors.
 const CONTROLS = [
@@ -83,6 +92,21 @@ function buildControls(faceLmPx, hands, a) {
     qx[k] = p.x + dx * t; qy[k] = p.y + dy * t;
     k++;
   };
+  const moveBand = (p, dx, dy, t, nx, ny, width, key) => {
+    const half = width * (1 - 0.22 * t);
+    move({ x: p.x + nx * width, y: p.y + ny * width }, dx, dy, t, key + ":a");
+    move({ x: p.x - nx * width, y: p.y - ny * width }, dx, dy, t, key + ":b");
+    move(
+      { x: p.x + nx * width * 1.8, y: p.y + ny * width * 1.8 },
+      dx, dy, t * 0.35, key + ":ga",
+    );
+    move(
+      { x: p.x - nx * width * 1.8, y: p.y - ny * width * 1.8 },
+      dx, dy, t * 0.35, key + ":gb",
+    );
+    fix({ x: p.x + nx * half * 2.8, y: p.y + ny * half * 2.8 }, key + ":fa");
+    fix({ x: p.x - nx * half * 2.8, y: p.y - ny * half * 2.8 }, key + ":fb");
+  };
   const falloff = (d, r) => {
     if (d >= r) return 0;
     const x = 1 - d / r;
@@ -93,6 +117,7 @@ function buildControls(faceLmPx, hands, a) {
     ? hands.find((h) => h.label === a.anchor.label)
     : null;
   const handGrab = targetHand?.pts[a.anchor.idx] || null;
+  const handChain = FINGER_CHAINS.find((chain) => chain.includes(a.anchor.idx)) || [a.anchor.idx];
   const grab = faceGrab || handGrab;
   if (!grab) return 0;
   const dx = a.x - grab.x;
@@ -116,7 +141,7 @@ function buildControls(faceLmPx, hands, a) {
     if (h.label === a.pincherLabel) continue;
     for (let i = 0; i < h.pts.length; i++) {
       if (a.anchor.type === "hand" && a.anchor.label === h.label && a.anchor.idx === i) continue;
-      if (targetHand === h && handGrab && Math.hypot(h.pts[i].x - handGrab.x, h.pts[i].y - handGrab.y) < handPullRadius) continue;
+      if (targetHand === h && handGrab && handChain.includes(i)) continue;
       fix(h.pts[i], "h" + h.label + ":" + i);
     }
   }
@@ -142,10 +167,34 @@ function buildControls(faceLmPx, hands, a) {
       guarded++;
     }
   } else if (targetHand && handGrab) {
-    for (let i = 0; i < targetHand.pts.length; i++) {
-      const p = targetHand.pts[i];
-      const t = falloff(Math.hypot(p.x - handGrab.x, p.y - handGrab.y), handPullRadius);
-      if (t) move(p, dx, dy, t, "h" + targetHand.label + ":" + i);
+    const pullLen = Math.hypot(dx, dy) || 1;
+    let nx = -dy / pullLen, ny = dx / pullLen;
+    if (pullLen < 4 && handChain.length > 1) {
+      const base = targetHand.pts[handChain[0]], tip = targetHand.pts[handChain[handChain.length - 1]];
+      const fx = tip.x - base.x, fy = tip.y - base.y;
+      const fl = Math.hypot(fx, fy) || 1;
+      nx = -fy / fl; ny = fx / fl;
+    }
+    const anchorPos = Math.max(0, handChain.indexOf(a.anchor.idx));
+    const bandWidth = Math.max(7, HAND_BAND_WIDTH_FRAC * W);
+    const guardWidth = Math.max(12, HAND_GUARD_WIDTH_FRAC * W);
+    for (let ci = 0; ci < handChain.length; ci++) {
+      const idx = handChain[ci];
+      const p = targetHand.pts[idx];
+      const jointT = Math.max(0, 1 - Math.abs(ci - anchorPos) / Math.max(2, handChain.length - 1));
+      const distT = falloff(Math.hypot(p.x - handGrab.x, p.y - handGrab.y), handPullRadius);
+      const t = Math.max(distT, jointT * 0.7);
+      if (!t) {
+        fix(p, "h" + targetHand.label + ":" + idx);
+        continue;
+      }
+      move(p, dx, dy, t, "h" + targetHand.label + ":" + idx);
+      moveBand(p, dx, dy, t, nx, ny, bandWidth, "hb" + targetHand.label + ":" + idx);
+    }
+    for (const idx of [0, 5, 9, 13, 17]) {
+      const p = targetHand.pts[idx];
+      fix({ x: p.x + nx * guardWidth, y: p.y + ny * guardWidth }, "hg" + targetHand.label + ":" + idx + ":a");
+      fix({ x: p.x - nx * guardWidth, y: p.y - ny * guardWidth }, "hg" + targetHand.label + ":" + idx + ":b");
     }
   }
   return k;
@@ -300,7 +349,7 @@ async function start() {
     pinch = new PinchController(P, W);
     borders = makeBorders(W, H);
 
-    const max = borders.length + CONTROLS.length + 468 + MAX_HANDS * 21 + 1;
+    const max = borders.length + CONTROLS.length + 468 + MAX_HANDS * 21 + 96;
     ctrlBuf = {
       px: new Float32Array(max), py: new Float32Array(max),
       qx: new Float32Array(max), qy: new Float32Array(max),
