@@ -11,7 +11,7 @@ const P = {
   grabFrac: 0.14,     // grab snap radius = grabFrac * frame width
   springK: 220,       // rebound stiffness
   springDamping: 15,  // rebound damping (lower = bouncier)
-  mlsAlpha: 1.15,     // MLS weight falloff (higher = more localized)
+  mlsAlpha: 1.3,      // MLS weight falloff (higher = more localized)
   target: "auto",     // grab target mode: 'auto' | 'face' | 'hand'
 };
 const TARGET_MODES = [
@@ -30,10 +30,10 @@ const SLIDERS = [
 ];
 
 const COLS = 64, ROWS = 48, MAX_HANDS = 2;
-const FACE_PULL_RADIUS_FRAC = 0.14;
-const FACE_GUARD_RADIUS_FRAC = 0.22;
-const FACE_MOVE_LIMIT = 56;
-const FACE_GUARD_LIMIT = 36;
+const FACE_PULL_RADIUS_FRAC = 0.105;
+const FACE_GUARD_RADIUS_FRAC = 0.2;
+const FACE_MOVE_LIMIT = 34;
+const FACE_GUARD_LIMIT = 72;
 const HAND_PULL_RADIUS_FRAC = 0.13;
 
 // Fixed control points = the face-oval ring + a few interior anchors.
@@ -100,6 +100,9 @@ function buildControls(faceLmPx, hands, a) {
   const facePullRadius = FACE_PULL_RADIUS_FRAC * W;
   const faceGuardRadius = FACE_GUARD_RADIUS_FRAC * W;
   const handPullRadius = HAND_PULL_RADIUS_FRAC * W;
+  const faceMidX = faceLmPx[1]?.x ?? faceLmPx[168]?.x ?? W / 2;
+  const faceSide = faceGrab ? Math.sign(faceGrab.x - faceMidX) || Math.sign(dx) || 1 : 0;
+  const sameFaceSide = (p) => !faceGrab || (p.x - faceMidX) * faceSide >= -8;
 
   for (let i = 0; i < borders.length; i++) fix(borders[i], "b" + i);
   if (faceLmPx.length) {
@@ -125,13 +128,16 @@ function buildControls(faceLmPx, hands, a) {
     let moved = 0;
     for (const item of local) {
       if (item.d >= facePullRadius || moved >= FACE_MOVE_LIMIT) break;
+      if (!sameFaceSide(item.p)) continue;
       move(item.p, dx, dy, falloff(item.d, facePullRadius), "f" + item.idx);
       moved++;
     }
     let guarded = 0;
     for (const item of local) {
-      if (item.d <= facePullRadius) continue;
-      if (item.d > faceGuardRadius || guarded >= FACE_GUARD_LIMIT) break;
+      const oppositeOrMidline = (item.p.x - faceMidX) * faceSide < 20;
+      if (!oppositeOrMidline && item.d <= facePullRadius) continue;
+      if (!oppositeOrMidline && item.d > faceGuardRadius) break;
+      if (guarded >= FACE_GUARD_LIMIT) break;
       fix(item.p, "f" + item.idx);
       guarded++;
     }
