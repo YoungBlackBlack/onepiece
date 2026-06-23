@@ -2,7 +2,6 @@
 
 import { initTrackers, detect } from "./tracking.js";
 import { createWarp } from "./warp.js";
-import { mlsRigidDeform } from "./mls.js";
 import { PinchController } from "./pinch.js";
 
 // ---- live-tunable params (driven by the on-screen panel) ----------------
@@ -11,7 +10,7 @@ const P = {
   grabFrac: 0.14,     // grab snap radius = grabFrac * frame width
   springK: 220,       // rebound stiffness
   springDamping: 15,  // rebound damping (lower = bouncier)
-  mlsAlpha: 1.3,      // MLS weight falloff (higher = more localized)
+  bandWidth: 1.0,     // textured rubber-band width multiplier
   target: "auto",     // grab target mode: 'auto' | 'face' | 'hand'
 };
 const TARGET_MODES = [
@@ -26,24 +25,13 @@ const SLIDERS = [
   { key: "grabFrac", label: "抓取半径", min: 0.05, max: 0.3, step: 0.01 },
   { key: "springK", label: "回弹刚度 K", min: 30, max: 500, step: 5 },
   { key: "springDamping", label: "回弹阻尼", min: 2, max: 60, step: 1 },
-  { key: "mlsAlpha", label: "变形 α", min: 0.6, max: 2.0, step: 0.05 },
+  { key: "bandWidth", label: "橡胶带宽", min: 0.6, max: 1.8, step: 0.05 },
 ];
 
 const COLS = 64, ROWS = 48, MAX_HANDS = 2;
-const FACE_PULL_RADIUS_FRAC = 0.105;
-const FACE_GUARD_RADIUS_FRAC = 0.2;
-const FACE_MOVE_LIMIT = 34;
-const FACE_GUARD_LIMIT = 72;
-const HAND_PULL_RADIUS_FRAC = 0.13;
-const HAND_BAND_WIDTH_FRAC = 0.026;
-const HAND_GUARD_WIDTH_FRAC = 0.045;
-const FINGER_CHAINS = [
-  [1, 2, 3, 4],
-  [5, 6, 7, 8],
-  [9, 10, 11, 12],
-  [13, 14, 15, 16],
-  [17, 18, 19, 20],
-];
+const BAND_SEGMENTS = 18;
+const FACE_RUBBER_WIDTH_FRAC = 0.045;
+const HAND_RUBBER_WIDTH_FRAC = 0.035;
 
 // Fixed control points = the face-oval ring + a few interior anchors.
 const CONTROLS = [
@@ -64,144 +52,80 @@ const progressFill = document.getElementById("progressFill");
 const hudEl = document.getElementById("hud");
 const panelEl = document.getElementById("panel");
 
-let W = 0, H = 0, warp = null, pinch = null, borders = [];
-let lastTs = 0, debug = false, running = false, ctrlBuf = null;
+let W = 0, H = 0, warp = null, pinch = null;
+let lastTs = 0, debug = false, running = false;
 let fps = 0;
 
-function makeBorders(W, H) {
-  return [
-    { x: 0, y: 0 }, { x: W, y: 0 }, { x: 0, y: H }, { x: W, y: H },
-    { x: W / 2, y: 0 }, { x: W / 2, y: H }, { x: 0, y: H / 2 }, { x: W, y: H / 2 },
-    { x: W / 4, y: 0 }, { x: 3 * W / 4, y: 0 }, { x: W / 4, y: H }, { x: 3 * W / 4, y: H },
-  ];
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v));
 }
 
-function buildControls(faceLmPx, hands, a) {
-  let k = 0;
-  const { px, py, qx, qy } = ctrlBuf;
-  const used = new Set();
-  const fix = (p, key = p) => {
-    if (used.has(key)) return;
-    used.add(key);
-    px[k] = qx[k] = p.x; py[k] = qy[k] = p.y; k++;
-  };
-  const move = (p, dx, dy, t, key = p) => {
-    if (used.has(key)) return;
-    used.add(key);
-    px[k] = p.x; py[k] = p.y;
-    qx[k] = p.x + dx * t; qy[k] = p.y + dy * t;
-    k++;
-  };
-  const moveBand = (p, dx, dy, t, nx, ny, width, key) => {
-    const half = width * (1 - 0.22 * t);
-    move({ x: p.x + nx * width, y: p.y + ny * width }, dx, dy, t, key + ":a");
-    move({ x: p.x - nx * width, y: p.y - ny * width }, dx, dy, t, key + ":b");
-    move(
-      { x: p.x + nx * width * 1.8, y: p.y + ny * width * 1.8 },
-      dx, dy, t * 0.35, key + ":ga",
-    );
-    move(
-      { x: p.x - nx * width * 1.8, y: p.y - ny * width * 1.8 },
-      dx, dy, t * 0.35, key + ":gb",
-    );
-    fix({ x: p.x + nx * half * 2.8, y: p.y + ny * half * 2.8 }, key + ":fa");
-    fix({ x: p.x - nx * half * 2.8, y: p.y - ny * half * 2.8 }, key + ":fb");
-  };
-  const falloff = (d, r) => {
-    if (d >= r) return 0;
-    const x = 1 - d / r;
-    return x * x * (3 - 2 * x);
-  };
-  const faceGrab = a.anchor.type === "face" ? faceLmPx[a.anchor.idx] : null;
-  const targetHand = a.anchor.type === "hand"
-    ? hands.find((h) => h.label === a.anchor.label)
-    : null;
-  const handGrab = targetHand?.pts[a.anchor.idx] || null;
-  const handChain = FINGER_CHAINS.find((chain) => chain.includes(a.anchor.idx)) || [a.anchor.idx];
-  const grab = faceGrab || handGrab;
-  if (!grab) return 0;
-  const dx = a.x - grab.x;
-  const dy = a.y - grab.y;
-  const facePullRadius = FACE_PULL_RADIUS_FRAC * W;
-  const faceGuardRadius = FACE_GUARD_RADIUS_FRAC * W;
-  const handPullRadius = HAND_PULL_RADIUS_FRAC * W;
-  const faceMidX = faceLmPx[1]?.x ?? faceLmPx[168]?.x ?? W / 2;
-  const faceSide = faceGrab ? Math.sign(faceGrab.x - faceMidX) || Math.sign(dx) || 1 : 0;
-  const sameFaceSide = (p) => !faceGrab || (p.x - faceMidX) * faceSide >= -8;
+function resolveAnchorPoint(faceLmPx, hands, a) {
+  if (!a.anchor) return null;
+  if (a.anchor.type === "face") return faceLmPx[a.anchor.idx] || null;
+  const h = hands.find((hand) => hand.label === a.anchor.label);
+  return h?.pts[a.anchor.idx] || null;
+}
 
-  for (let i = 0; i < borders.length; i++) fix(borders[i], "b" + i);
-  if (faceLmPx.length) {
-    for (const idx of CONTROLS) {
-      if (a.anchor.type === "face" && a.anchor.idx === idx) continue;
-      if (faceGrab && Math.hypot(faceLmPx[idx].x - faceGrab.x, faceLmPx[idx].y - faceGrab.y) < facePullRadius) continue;
-      fix(faceLmPx[idx], "f" + idx);
-    }
-  }
-  for (const h of hands) {
-    if (h.label === a.pincherLabel) continue;
-    for (let i = 0; i < h.pts.length; i++) {
-      if (a.anchor.type === "hand" && a.anchor.label === h.label && a.anchor.idx === i) continue;
-      if (targetHand === h && handGrab && handChain.includes(i)) continue;
-      fix(h.pts[i], "h" + h.label + ":" + i);
-    }
+function drawTexturedBand(source, target, kind) {
+  const dx = target.x - source.x, dy = target.y - source.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 8) return;
+
+  const ux = dx / len, uy = dy / len;
+  const nx = -uy, ny = ux;
+  const rootW = (kind === "face" ? FACE_RUBBER_WIDTH_FRAC : HAND_RUBBER_WIDTH_FRAC) * W * P.bandWidth;
+  const tipW = rootW * 0.72;
+  const srcLen = Math.max(8, rootW * 0.65);
+  const srcW = Math.max(10, rootW * 1.35);
+  const sx = clamp(source.x - srcLen * 0.45, 0, Math.max(0, W - srcLen));
+  const sy = clamp(source.y - srcW * 0.5, 0, Math.max(0, H - srcW));
+
+  octx.save();
+  octx.globalCompositeOperation = "source-over";
+  for (let i = 0; i < BAND_SEGMENTS; i++) {
+    const t0 = i / BAND_SEGMENTS, t1 = (i + 1) / BAND_SEGMENTS;
+    const c0 = { x: source.x + dx * t0, y: source.y + dy * t0 };
+    const c1 = { x: source.x + dx * t1, y: source.y + dy * t1 };
+    const w0 = rootW + (tipW - rootW) * t0;
+    const w1 = rootW + (tipW - rootW) * t1;
+    const w = (w0 + w1) * 0.5;
+    const segLen = Math.hypot(c1.x - c0.x, c1.y - c0.y) || 1;
+    const ox = c0.x - nx * w * 0.5;
+    const oy = c0.y - ny * w * 0.5;
+
+    octx.save();
+    octx.beginPath();
+    octx.moveTo(c0.x + nx * w0 * 0.5, c0.y + ny * w0 * 0.5);
+    octx.lineTo(c1.x + nx * w1 * 0.5, c1.y + ny * w1 * 0.5);
+    octx.lineTo(c1.x - nx * w1 * 0.5, c1.y - ny * w1 * 0.5);
+    octx.lineTo(c0.x - nx * w0 * 0.5, c0.y - ny * w0 * 0.5);
+    octx.closePath();
+    octx.clip();
+    octx.setTransform(
+      (ux * segLen) / srcLen, (uy * segLen) / srcLen,
+      (nx * w) / srcW, (ny * w) / srcW,
+      ox, oy,
+    );
+    octx.drawImage(video, sx, sy, srcLen, srcW, 0, 0, srcLen, srcW);
+    octx.restore();
   }
 
-  if (faceGrab) {
-    const local = faceLmPx
-      .map((p, idx) => ({ p, idx, d: Math.hypot(p.x - faceGrab.x, p.y - faceGrab.y) }))
-      .sort((a, b) => a.d - b.d);
-    let moved = 0;
-    for (const item of local) {
-      if (item.d >= facePullRadius || moved >= FACE_MOVE_LIMIT) break;
-      if (!sameFaceSide(item.p)) continue;
-      move(item.p, dx, dy, falloff(item.d, facePullRadius), "f" + item.idx);
-      moved++;
-    }
-    let guarded = 0;
-    for (const item of local) {
-      const oppositeOrMidline = (item.p.x - faceMidX) * faceSide < 20;
-      if (!oppositeOrMidline && item.d <= facePullRadius) continue;
-      if (!oppositeOrMidline && item.d > faceGuardRadius) break;
-      if (guarded >= FACE_GUARD_LIMIT) break;
-      fix(item.p, "f" + item.idx);
-      guarded++;
-    }
-  } else if (targetHand && handGrab) {
-    const pullLen = Math.hypot(dx, dy) || 1;
-    let nx = -dy / pullLen, ny = dx / pullLen;
-    if (pullLen < 4 && handChain.length > 1) {
-      const base = targetHand.pts[handChain[0]], tip = targetHand.pts[handChain[handChain.length - 1]];
-      const fx = tip.x - base.x, fy = tip.y - base.y;
-      const fl = Math.hypot(fx, fy) || 1;
-      nx = -fy / fl; ny = fx / fl;
-    }
-    const anchorPos = Math.max(0, handChain.indexOf(a.anchor.idx));
-    const bandWidth = Math.max(7, HAND_BAND_WIDTH_FRAC * W);
-    const guardWidth = Math.max(12, HAND_GUARD_WIDTH_FRAC * W);
-    for (let ci = 0; ci < handChain.length; ci++) {
-      const idx = handChain[ci];
-      const p = targetHand.pts[idx];
-      const jointT = Math.max(0, 1 - Math.abs(ci - anchorPos) / Math.max(2, handChain.length - 1));
-      const distT = falloff(Math.hypot(p.x - handGrab.x, p.y - handGrab.y), handPullRadius);
-      const t = Math.max(distT, jointT * 0.7);
-      if (!t) {
-        fix(p, "h" + targetHand.label + ":" + idx);
-        continue;
-      }
-      move(p, dx, dy, t, "h" + targetHand.label + ":" + idx);
-      moveBand(p, dx, dy, t, nx, ny, bandWidth, "hb" + targetHand.label + ":" + idx);
-    }
-    for (const idx of [0, 5, 9, 13, 17]) {
-      const p = targetHand.pts[idx];
-      fix({ x: p.x + nx * guardWidth, y: p.y + ny * guardWidth }, "hg" + targetHand.label + ":" + idx + ":a");
-      fix({ x: p.x - nx * guardWidth, y: p.y - ny * guardWidth }, "hg" + targetHand.label + ":" + idx + ":b");
-    }
-  }
-  return k;
+  // Softly cap the grabbed end so the band reads as material, not a cut strip.
+  octx.fillStyle = kind === "face" ? "rgba(238,183,164,0.18)" : "rgba(236,190,165,0.14)";
+  octx.beginPath();
+  octx.ellipse(target.x, target.y, tipW * 0.42, tipW * 0.28, Math.atan2(uy, ux), 0, Math.PI * 2);
+  octx.fill();
+  octx.restore();
+}
+
+function drawRubberEffect(faceLmPx, hands, a) {
+  const source = resolveAnchorPoint(faceLmPx, hands, a);
+  if (!source) return;
+  drawTexturedBand(source, { x: a.x, y: a.y }, a.anchor.type);
 }
 
 function drawDebug(faceLmPx, hands, a) {
-  octx.clearRect(0, 0, W, H);
   octx.fillStyle = "rgba(80,220,120,0.6)";
   for (const p of faceLmPx) { octx.beginPath(); octx.arc(p.x, p.y, 1.2, 0, 7); octx.fill(); }
   if (faceLmPx.length) {
@@ -250,24 +174,17 @@ function loop(now) {
   let a = { active: false, anchor: null, pinching: false, pincherLabel: null };
   if (faceLmPx.length || hands.length) {
     a = pinch.update(faceLmPx, hands, dt);
-    if (a.active) {
-      const m = buildControls(faceLmPx, hands, a);
-      const { px, py, qx, qy } = ctrlBuf;
-      if (m) mlsRigidDeform(rest, positions, n, px, py, qx, qy, m, P.mlsAlpha);
-      else positions.set(rest);
-    } else {
-      positions.set(rest);
-    }
+    positions.set(rest);
   } else {
     positions.set(rest);
   }
   geo.attributes.position.needsUpdate = true;
 
-  if (debug) drawDebug(faceLmPx, hands, a);
-  else octx.clearRect(0, 0, W, H);
-
-  updateHud(face, hands, a);
   warp.render();
+  octx.clearRect(0, 0, W, H);
+  if (a.active) drawRubberEffect(faceLmPx, hands, a);
+  if (debug) drawDebug(faceLmPx, hands, a);
+  updateHud(face, hands, a);
 }
 
 function setTarget(mode) {
@@ -347,13 +264,6 @@ async function start() {
 
     warp = createWarp(glCanvas, video, W, H, COLS, ROWS);
     pinch = new PinchController(P, W);
-    borders = makeBorders(W, H);
-
-    const max = borders.length + CONTROLS.length + 468 + MAX_HANDS * 21 + 96;
-    ctrlBuf = {
-      px: new Float32Array(max), py: new Float32Array(max),
-      qx: new Float32Array(max), qy: new Float32Array(max),
-    };
 
     buildPanel();
     panelEl.hidden = false;

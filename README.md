@@ -5,8 +5,8 @@
 **纯前端，零构建步骤，没有一行 Python 业务逻辑。** 追踪和变形全在浏览器里跑：
 
 - **MediaPipe Tasks (JS)** — `FaceLandmarker`(468 点) + `HandLandmarker`(21 点)，模型走 CDN。
-- **MLS 刚性变形** (`mls.js`) — Moving Least Squares，整片脸平滑跟手拉伸。
-- **Three.js** — 全帧网格贴摄像头画面，在 GPU 上渲染变形结果。
+- **纹理橡胶带合成** — 保留摄像头原画，只在抓点和手指之间绘制一条从局部皮肤/手指取样的弹性带，避免整张脸或背景被拖走。
+- **Three.js** — GPU 渲染摄像头底图；上层 2D canvas 负责橡胶带和调试叠加层。
 
 ## 运行
 
@@ -51,15 +51,15 @@ npx serve .
 | 抓取半径 | 捏合点吸附到关键点的半径（占画面宽比例） |
 | 回弹刚度 K | 松手回弹的快慢/力度 |
 | 回弹阻尼 | 余震，越小越 Q 弹、越大越快停稳 |
-| 变形 α | MLS 权重衰减，越大越局部 |
+| 橡胶带宽 | 被拉出来的纹理带宽度，越大越厚 |
 
-`main.js` 顶部 `P = {...}` 是这些值的默认值；`COLS/ROWS`（网格密度）和 `CONTROLS`（钉住脸的控制点）仍是代码常量。
+`main.js` 顶部 `P = {...}` 是这些值的默认值；`COLS/ROWS` 控制底图网格密度，`BAND_SEGMENTS` 和 `*_RUBBER_WIDTH_FRAC` 控制橡胶带形态。
 
 ## 文件
 
 - `index.html` — 页面 + importmap
 - `tracking.js` — MediaPipe 两个 landmarker
 - `pinch.js` — 捏合状态机 + 阻尼弹簧回弹
-- `mls.js` — MLS 刚性变形核心
+- `mls.js` — 旧版 MLS 变形核心（保留备用，当前主流程不调用）
 - `warp.js` — Three.js 网格 / 纹理 / 渲染
 - `main.js` — 主循环与参数
